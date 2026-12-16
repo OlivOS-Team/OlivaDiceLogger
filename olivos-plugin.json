@@ -5,7 +5,7 @@
   "summary": "OlivaDice 日志模块，记录跑团过程并生成日志，支持在线日志渲染器联动。",
   "description": "本模块为OlivaDice的日志模块，提供了跑团日志记录器，它可以在跑团过程中对日志进行记录，并由结果生成跑团日志，与在线的跑团日志渲染器进行联动、或发送日志邮件。日志上传失败最多尝试三次，仍失败时记录错误。",
   "category": "utility",
-  "tags": ["olivadice", "trpg", "log", "跑团与规则", "official"],
+  "tags": ["olivadice", "trpg", "log", "official"],
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/OlivOS-Team/OlivaDiceLogger",
   "repository": "https://github.com/OlivOS-Team/OlivaDiceLogger",
