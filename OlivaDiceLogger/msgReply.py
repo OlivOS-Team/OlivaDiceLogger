@@ -37,6 +37,22 @@ def data_init(plugin_event, Proc):
     OlivaDiceLogger.userConfig.initUserConfigNoteDefault(Proc.Proc_data['bot_info_dict'])
 
 
+def _get_log_tables(plugin_event, group_id):
+    # 旧 Core 未指定 default 时会返回全局共享容器。仅在缺值时分配，已有空表也保留原引用。
+    def get_table(key, table_type):
+        table = OlivaDiceCore.userConfig.getUserConfigByKey(
+            userId=group_id,
+            userType='group',
+            platform=plugin_event.platform['platform'],
+            userConfigKey=key,
+            botHash=plugin_event.bot_info.hash,
+            default=False,
+        )
+        return table if isinstance(table, table_type) else table_type()
+
+    return get_table('logNameList', list), get_table('logNameDict', dict), get_table('logNameTimeDict', dict)
+
+
 def unity_reply(plugin_event, Proc):
     OlivaDiceCore.userConfig.setMsgCount()
     dictTValue = OlivaDiceCore.msgCustom.dictTValue.copy()
@@ -762,39 +778,7 @@ def unity_reply(plugin_event, Proc):
                         replyMsg(plugin_event, tmp_reply_str)
                         return
 
-                log_name_list = (
-                    OlivaDiceCore.userConfig.getUserConfigByKey(
-                        userId=tmp_hagID,
-                        userType='group',
-                        platform=plugin_event.platform['platform'],
-                        userConfigKey='logNameList',
-                        botHash=plugin_event.bot_info.hash,
-                    )
-                    or []
-                )
-
-                log_name_dict = (
-                    OlivaDiceCore.userConfig.getUserConfigByKey(
-                        userId=tmp_hagID,
-                        userType='group',
-                        platform=plugin_event.platform['platform'],
-                        userConfigKey='logNameDict',
-                        botHash=plugin_event.bot_info.hash,
-                    )
-                    or {}
-                )
-
-                log_name_time_dict = (
-                    OlivaDiceCore.userConfig.getUserConfigByKey(
-                        userId=tmp_hagID,
-                        userType='group',
-                        platform=plugin_event.platform['platform'],
-                        userConfigKey='logNameTimeDict',
-                        botHash=plugin_event.bot_info.hash,
-                    )
-                    or {}
-                )
-
+                log_name_list, log_name_dict, log_name_time_dict = _get_log_tables(plugin_event, tmp_hagID)
                 is_continue = log_name in log_name_list
                 last_message_id = None
 
@@ -814,9 +798,7 @@ def unity_reply(plugin_event, Proc):
                     log_name_list.append(log_name)
                     log_name_dict[log_name] = str(uuid.uuid4())
                     log_name_time_dict[log_name] = {'start_time': time.time(), 'end_time': 0, 'total_time': 0}
-                    # 初始化日志状态数据
                     tmp_log_uuid = log_name_dict[log_name]
-                    OlivaDiceLogger.logger.init_log_status(tmp_log_uuid, plugin_event, tmp_hagID)
                     dictTValue['tLogName'] = log_name
                     dictTValue['tLogUUID'] = tmp_log_uuid
                     tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
@@ -842,6 +824,10 @@ def unity_reply(plugin_event, Proc):
 
                 # 不管是否为继续日志，都检查并创建status文件
                 tmp_log_uuid = log_name_dict[log_name]
+                if is_continue:
+                    OlivaDiceLogger.logger.resume_log_status(tmp_log_uuid, plugin_event, tmp_hagID)
+                else:
+                    OlivaDiceLogger.logger.init_log_status(tmp_log_uuid, plugin_event, tmp_hagID)
                 tmp_logName = f'log_{tmp_log_uuid}_{log_name}'
                 dataPath = OlivaDiceLogger.data.dataPath
                 dataLogPath = OlivaDiceLogger.data.dataLogPath
@@ -2654,6 +2640,7 @@ def unity_reply(plugin_event, Proc):
                 # 续接码验证通过，立即销毁（一次性）
                 del OlivaDiceLogger.data.dictContinueCode[log_uuid]
                 # 关闭旧群日志（跨群/跨平台时）
+                active_status = None
                 old_group_hash = code_entry.get('old_group_hash')
                 tmp_current_group_hash = OlivaDiceCore.userConfig.getUserHash(
                     tmp_hagID, 'group', plugin_event.platform['platform']
@@ -2667,8 +2654,11 @@ def unity_reply(plugin_event, Proc):
                             if not tmp_config_note.get('logEnable', False):
                                 continue
                             tmp_name_dict = tmp_config_note.get('logNameDict', {})
-                            if log_uuid not in tmp_name_dict.values():
+                            if tmp_name_dict.get(tmp_config_note.get('logActiveName')) != log_uuid:
                                 continue
+                            source_status = tmp_config_note.get('logStatus')
+                            if isinstance(source_status, dict) and source_status.get(log_uuid):
+                                active_status = source_status[log_uuid]
                             # 关闭该 botHash 下的日志
                             tmp_config_note['logEnable'] = False
                             # 补时间
@@ -2709,33 +2699,11 @@ def unity_reply(plugin_event, Proc):
                     f'log_{log_uuid}_', ''
                 ).replace('.olivadicelog', '')
                 # 读取当前群 config
-                log_name_list = OlivaDiceCore.userConfig.getUserConfigByKey(
-                    userId=tmp_hagID,
-                    userType='group',
-                    platform=plugin_event.platform['platform'],
-                    userConfigKey='logNameList',
-                    botHash=plugin_event.bot_info.hash,
-                )
-                if log_name_list is None:
-                    log_name_list = []
-                log_name_dict = OlivaDiceCore.userConfig.getUserConfigByKey(
-                    userId=tmp_hagID,
-                    userType='group',
-                    platform=plugin_event.platform['platform'],
-                    userConfigKey='logNameDict',
-                    botHash=plugin_event.bot_info.hash,
-                )
-                if log_name_dict is None:
-                    log_name_dict = {}
-                log_name_time_dict = OlivaDiceCore.userConfig.getUserConfigByKey(
-                    userId=tmp_hagID,
-                    userType='group',
-                    platform=plugin_event.platform['platform'],
-                    userConfigKey='logNameTimeDict',
-                    botHash=plugin_event.bot_info.hash,
-                )
-                if log_name_time_dict is None:
-                    log_name_time_dict = {}
+                log_name_list, log_name_dict, log_name_time_dict = _get_log_tables(plugin_event, tmp_hagID)
+                if old_group_hash != tmp_current_group_hash:
+                    OlivaDiceLogger.logger.resume_log_status(log_uuid, plugin_event, tmp_hagID, active_status)
+                else:
+                    OlivaDiceLogger.logger.init_log_status(log_uuid, plugin_event, tmp_hagID)
                 # 从文件读取累计时长（含 fallback），start_time 设为当前
                 file_total_time = OlivaDiceLogger.logger.read_log_total_time_from_file(log_uuid)
                 if file_total_time is None:

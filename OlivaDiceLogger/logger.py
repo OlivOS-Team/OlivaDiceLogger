@@ -17,6 +17,7 @@ _  / / /_  /  __  / __ | / /__  /| |_  / / /__  / _  /    __  __/
 import OlivaDiceCore
 import OlivaDiceLogger
 
+import copy
 import time
 import uuid
 import re
@@ -1066,38 +1067,44 @@ def normalize_log_status_config(raw_value):
 
 
 def init_log_status(log_uuid, plugin_event, tmp_hagID):
-    """初始化日志状态数据"""
-    # 获取当前群组配置中的logStatus
+    """初始化新日志的群内统计，避免旧 Core 把检定写入共享默认字典。"""
+    _set_log_status(log_uuid, plugin_event, tmp_hagID, None)
+
+
+def resume_log_status(log_uuid, plugin_event, tmp_hagID, active_status=None):
+    # 正在记录的群可能尚未执行 off，文件只包含上一次暂停时的统计。
+    # 仅复制当前 UUID；从文件读出的对象已独立，无需再次复制。
+    if active_status:
+        status = copy.deepcopy(active_status)
+    else:
+        status = read_status_from_file(log_uuid)
+    _set_log_status(log_uuid, plugin_event, tmp_hagID, status)
+
+
+def _set_log_status(log_uuid, plugin_event, tmp_hagID, status):
     raw_log_status = OlivaDiceCore.userConfig.getUserConfigByKey(
         userId=tmp_hagID,
         userType='group',
         platform=plugin_event.platform['platform'],
         userConfigKey='logStatus',
         botHash=plugin_event.bot_info.hash,
+        default=False,
     )
-
     log_status = normalize_log_status_config(raw_log_status)
-    if log_status != raw_log_status:
-        OlivaDiceCore.userConfig.setUserConfigByKey(
-            userId=tmp_hagID,
-            userType='group',
-            platform=plugin_event.platform['platform'],
-            userConfigKey='logStatus',
-            userConfigValue=log_status,
-            botHash=plugin_event.bot_info.hash,
-        )
-
-    # 如果该UUID不存在，则创建
-    if log_uuid not in log_status:
+    if isinstance(status, dict) and status:
+        log_status[log_uuid] = status
+    elif log_uuid not in log_status:
         log_status[log_uuid] = {}
-        OlivaDiceCore.userConfig.setUserConfigByKey(
-            userId=tmp_hagID,
-            userType='group',
-            platform=plugin_event.platform['platform'],
-            userConfigKey='logStatus',
-            userConfigValue=log_status,
-            botHash=plugin_event.bot_info.hash,
-        )
+    else:
+        return
+    OlivaDiceCore.userConfig.setUserConfigByKey(
+        userId=tmp_hagID,
+        userType='group',
+        platform=plugin_event.platform['platform'],
+        userConfigKey='logStatus',
+        userConfigValue=log_status,
+        botHash=plugin_event.bot_info.hash,
+    )
 
 
 def persist_log_status(log_uuid, plugin_event, tmp_hagID):
@@ -1108,6 +1115,7 @@ def persist_log_status(log_uuid, plugin_event, tmp_hagID):
         platform=plugin_event.platform['platform'],
         userConfigKey='logStatus',
         botHash=plugin_event.bot_info.hash,
+        default=False,
     )
     log_status = normalize_log_status_config(raw_log_status)
     if log_uuid in log_status:
@@ -1122,6 +1130,7 @@ def clear_log_status(log_uuid, plugin_event, tmp_hagID):
         platform=plugin_event.platform['platform'],
         userConfigKey='logStatus',
         botHash=plugin_event.bot_info.hash,
+        default=False,
     )
     log_status = normalize_log_status_config(raw_log_status)
     if log_uuid in log_status:
@@ -1144,6 +1153,7 @@ def get_log_status(log_uuid, plugin_event, tmp_hagID):
         platform=plugin_event.platform['platform'],
         userConfigKey='logStatus',
         botHash=plugin_event.bot_info.hash,
+        default=False,
     )
     log_status = normalize_log_status_config(raw_log_status)
     if log_uuid in log_status:
