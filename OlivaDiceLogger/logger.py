@@ -31,11 +31,57 @@ from contextlib import contextmanager
 from functools import wraps
 
 gLoggerIOLockMap = {}
+gLoggerIOLockMapGuard = threading.Lock()
 gLoggerEntryPending = {}
 gLoggerEntryQueueLock = threading.Lock()
 gLoggerEntryCondition = threading.Condition(gLoggerEntryQueueLock)
 gLoggerForwardFetchSlots = threading.BoundedSemaphore(4)
 gLoggerForwardFetchTimeout = 30.0
+
+
+def get_logger_io_lock(file_path):
+    """按规范化路径返回每文件可重入 IO 锁，避免并发初始化竞态并便于跨插件协同加锁。"""
+    key = os.path.normcase(os.path.abspath(str(file_path)))
+    with gLoggerIOLockMapGuard:
+        lock = gLoggerIOLockMap.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            gLoggerIOLockMap[key] = lock
+        return lock
+
+
+def atomic_write_text(file_path, content, encoding='utf-8', retries=5):
+    """经同目录唯一临时文件 flush+fsync 后 os.replace 原子替换，防止并发读写产生半截或损坏文件。"""
+    target = os.path.abspath(str(file_path))
+    parent = os.path.dirname(target)
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+    tmp_name = '.%s.%d.%d.%s.tmp' % (
+        os.path.basename(target),
+        os.getpid(),
+        threading.get_ident(),
+        uuid.uuid4().hex[:8],
+    )
+    tmp_path = os.path.join(parent, tmp_name)
+    try:
+        with open(tmp_path, 'w', encoding=encoding) as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp_path, target)
+                return
+            except PermissionError:
+                if attempt >= retries - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def safe_text(value):
@@ -272,17 +318,14 @@ def _handle_message_recall(event, entry):
             if not os.path.exists(log_file):
                 return
 
-            if log_file not in gLoggerIOLockMap:
-                gLoggerIOLockMap[log_file] = threading.Lock()
-
-            with gLoggerIOLockMap[log_file]:
+            with get_logger_io_lock(log_file):
                 updated_lines = []
                 modified = False
                 with open(log_file, 'r', encoding='utf-8') as f:
                     for line in f:
                         try:
                             log_entry = json.loads(line.strip())
-                            if str(log_entry.get('message_id')) == str(message_id):
+                            if isinstance(log_entry, dict) and str(log_entry.get('message_id')) == str(message_id):
                                 log_entry['deleted'] = True
                                 modified = True
                             updated_lines.append(json.dumps(log_entry, ensure_ascii=False) + '\n')
@@ -290,8 +333,7 @@ def _handle_message_recall(event, entry):
                             continue
 
                 if modified:
-                    with open(log_file, 'w', encoding='utf-8') as f:
-                        f.writelines(updated_lines)
+                    atomic_write_text(log_file, ''.join(updated_lines))
 
     except Exception:
         traceback.print_exc()
@@ -569,15 +611,9 @@ def ordered_log_entry(data_log_file, entry=None):
 
 def write_log_entry(data_log_file, log_dict):
     """线程安全地追加一条日志记录"""
-    if data_log_file not in gLoggerIOLockMap:
-        gLoggerIOLockMap[data_log_file] = threading.Lock()
-    loggerIOLock = gLoggerIOLockMap[data_log_file]
-    loggerIOLock.acquire()
-    try:
+    with get_logger_io_lock(data_log_file):
         with open(data_log_file, 'a+', encoding='utf-8') as dataLogFile_f:
             dataLogFile_f.write('%s\n' % json.dumps(log_dict, ensure_ascii=False))
-    finally:
-        loggerIOLock.release()
 
 
 def loggerEntry(event, funcType, sender, dectData, message):
@@ -755,38 +791,31 @@ def init_log_file(logName):
     dataLogPath = OlivaDiceLogger.data.dataLogPath
     dataLogFile = '%s%s/%s.olivadicelog' % (dataPath, dataLogPath, logName)
     try:
-        # 如果文件不存在,创建并添加初始的duration记录
-        if not os.path.exists(dataLogFile):
-            if dataLogFile not in gLoggerIOLockMap:
-                gLoggerIOLockMap[dataLogFile] = threading.Lock()
-
-            with gLoggerIOLockMap[dataLogFile]:
+        with get_logger_io_lock(dataLogFile):
+            # 如果文件不存在,创建并添加初始的duration记录
+            if not os.path.exists(dataLogFile):
                 total_record = {'type': 'log_total_duration', 'total_time': 0}
-                with open(dataLogFile, 'w', encoding='utf-8') as f:
-                    f.write(json.dumps(total_record, ensure_ascii=False) + '\n')
-        else:
-            # 文件已存在,检查是否有duration记录
-            has_duration = False
-            with open(dataLogFile, 'r', encoding='utf-8') as f:
-                for line in f:
+                atomic_write_text(dataLogFile, json.dumps(total_record, ensure_ascii=False) + '\n')
+            else:
+                # 文件已存在,检查是否有duration记录
+                has_duration = False
+                with open(dataLogFile, 'r', encoding='utf-8') as f:
+                    existing_content = f.read()
+                for line in existing_content.splitlines():
                     try:
                         log_entry = json.loads(line.strip())
-                        if log_entry.get('type') == 'log_total_duration':
+                        if isinstance(log_entry, dict) and log_entry.get('type') == 'log_total_duration':
                             has_duration = True
                             break
                     except Exception:
                         continue
-            # 如果没有duration记录,在开头添加
-            if not has_duration:
-                if dataLogFile not in gLoggerIOLockMap:
-                    gLoggerIOLockMap[dataLogFile] = threading.Lock()
-                with gLoggerIOLockMap[dataLogFile]:
-                    with open(dataLogFile, 'r', encoding='utf-8') as f:
-                        existing_content = f.read()
+                # 如果没有duration记录,在开头添加
+                if not has_duration:
                     total_record = {'type': 'log_total_duration', 'total_time': 0}
-                    with open(dataLogFile, 'w', encoding='utf-8') as f:
-                        f.write(json.dumps(total_record, ensure_ascii=False) + '\n')
-                        f.write(existing_content)
+                    atomic_write_text(
+                        dataLogFile,
+                        json.dumps(total_record, ensure_ascii=False) + '\n' + existing_content,
+                    )
     except Exception:
         traceback.print_exc()
 
@@ -794,10 +823,7 @@ def init_log_file(logName):
 def update_log_total_duration(dataLogFile, total_duration):
     """更新olivadicelog文件中的log_total_duration条目"""
     try:
-        if dataLogFile not in gLoggerIOLockMap:
-            gLoggerIOLockMap[dataLogFile] = threading.Lock()
-
-        with gLoggerIOLockMap[dataLogFile]:
+        with get_logger_io_lock(dataLogFile):
             updated_lines = []
             duration_updated = False
 
@@ -805,7 +831,7 @@ def update_log_total_duration(dataLogFile, total_duration):
                 for line in f:
                     try:
                         log_entry = json.loads(line.strip())
-                        if log_entry.get('type') == 'log_total_duration':
+                        if isinstance(log_entry, dict) and log_entry.get('type') == 'log_total_duration':
                             log_entry['total_time'] = total_duration
                             duration_updated = True
                         updated_lines.append(json.dumps(log_entry, ensure_ascii=False) + '\n')
@@ -815,8 +841,7 @@ def update_log_total_duration(dataLogFile, total_duration):
             if not duration_updated:
                 total_record = {'type': 'log_total_duration', 'total_time': total_duration}
                 updated_lines.insert(0, json.dumps(total_record, ensure_ascii=False) + '\n')
-            with open(dataLogFile, 'w', encoding='utf-8') as f:
-                f.writelines(updated_lines)
+            atomic_write_text(dataLogFile, ''.join(updated_lines))
     except Exception:
         traceback.print_exc()
 
@@ -876,36 +901,45 @@ def releaseLogFile(logName, total_duration=0, temp=False):
         return False
     tmp_dataLogFile = None
     try:
-        # 更新olivadicelog中的总时长记录
-        update_log_total_duration(dataLogFile, total_duration)
-        with open(dataLogFile, 'r+', encoding='utf-8', errors='ignore') as dataLogFile_f:
-            tmp_dataLogFile = dataLogFile_f.read()
+        # 更新总时长并在同一源文件锁内快照读取，防止并发追加/撤回/重算读到半截内容
+        with get_logger_io_lock(dataLogFile):
+            update_log_total_duration(dataLogFile, total_duration)
+            with open(dataLogFile, 'r', encoding='utf-8', errors='ignore') as dataLogFile_f:
+                tmp_dataLogFile = dataLogFile_f.read()
         if tmp_dataLogFile:
             tmp_dataLogFile = tmp_dataLogFile.strip('\n')
             tmp_dataLogFile_list = tmp_dataLogFile.split('\n')
-            res_logFile_str = ''
+            res_lines = []
             for tmp_dataLogFile_list_this in tmp_dataLogFile_list:
                 tmp_dataLog_json = None
                 try:
                     tmp_dataLog_json = json.loads(tmp_dataLogFile_list_this)
                 except Exception:
                     tmp_dataLog_json = None
-                if tmp_dataLog_json:
+                if isinstance(tmp_dataLog_json, dict) and tmp_dataLog_json:
                     # 跳过已删除消息和总时长记录
                     if tmp_dataLog_json.get('deleted', False):
                         continue
                     if tmp_dataLog_json.get('type') == 'log_total_duration':
                         continue
-                    tmp_sender_name = str(tmp_dataLog_json['sender']['name'])
-                    tmp_sender_id = str(tmp_dataLog_json['sender']['id'])
-                    res_logFile_str += '%s(%s) %s\n%s\n' % (
-                        tmp_sender_name,
-                        tmp_sender_id,
-                        str(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(tmp_dataLog_json['time']))),
-                        str(tmp_dataLog_json['message']),
+                    tmp_sender = tmp_dataLog_json.get('sender')
+                    if not isinstance(tmp_sender, dict) or 'time' not in tmp_dataLog_json:
+                        continue
+                    tmp_sender_name = str(tmp_sender.get('name', 'N/A'))
+                    tmp_sender_id = str(tmp_sender.get('id', -1))
+                    res_lines.append(
+                        '%s(%s) %s\n%s\n'
+                        % (
+                            tmp_sender_name,
+                            tmp_sender_id,
+                            str(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(tmp_dataLog_json['time']))),
+                            str(tmp_dataLog_json.get('message', '')),
+                        )
                     )
-            with open(dataLogFile_1, 'w+', encoding='utf-8') as dataLogFile_f:
-                dataLogFile_f.write(res_logFile_str)
+            res_logFile_str = ''.join(res_lines)
+            # 对目标 .trpglog 加每文件锁并原子替换，彻底规避并发生成或上传时的读写竞态
+            with get_logger_io_lock(dataLogFile_1):
+                atomic_write_text(dataLogFile_1, res_logFile_str)
             return True
     except Exception:
         traceback.print_exc()
@@ -918,8 +952,9 @@ def uploadLogFile(logName, timeout=60, content=None):
         dataPath = OlivaDiceLogger.data.dataPath
         dataLogPath = OlivaDiceLogger.data.dataLogPath
         dataLogFile = '%s%s/%s.trpglog' % (dataPath, dataLogPath, logName)
-        with open(dataLogFile, 'rb') as dataLogFile_f:
-            content = dataLogFile_f.read()
+        with get_logger_io_lock(dataLogFile):
+            with open(dataLogFile, 'rb') as dataLogFile_f:
+                content = dataLogFile_f.read()
     url = OlivaDiceLogger.data.dataLogUpload
     files = {'file': content}
     data = {'name': logName}
@@ -956,8 +991,9 @@ def upload_with_retry(logName, timeout=60, attempts=3, max_total_seconds=None):
         timeout = 60
     deadline = None if max_total_seconds is None else time.monotonic() + max_total_seconds
     dataLogFile = '%s%s/%s.trpglog' % (OlivaDiceLogger.data.dataPath, OlivaDiceLogger.data.dataLogPath, logName)
-    with open(dataLogFile, 'rb') as dataLogFile_f:
-        content = dataLogFile_f.read()
+    with get_logger_io_lock(dataLogFile):
+        with open(dataLogFile, 'rb') as dataLogFile_f:
+            content = dataLogFile_f.read()
 
     last_error = None
     for attempt in range(attempts):
@@ -1036,8 +1072,8 @@ def write_status_to_file(log_uuid, status_data):
     dataLogPath = OlivaDiceLogger.data.dataLogPath
     status_file = f'{dataPath}{dataLogPath}/status_{log_uuid}.json'
     try:
-        with open(status_file, 'w', encoding='utf-8') as f:
-            json.dump(status_data, f, ensure_ascii=False, indent=2)
+        with get_logger_io_lock(status_file):
+            atomic_write_text(status_file, json.dumps(status_data, ensure_ascii=False, indent=2))
         return True
     except Exception:
         traceback.print_exc()
@@ -1051,8 +1087,9 @@ def read_status_from_file(log_uuid):
     status_file = f'{dataPath}{dataLogPath}/status_{log_uuid}.json'
     try:
         if os.path.exists(status_file):
-            with open(status_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            with get_logger_io_lock(status_file):
+                with open(status_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
         return None
     except Exception:
         traceback.print_exc()
